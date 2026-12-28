@@ -18,7 +18,7 @@ Theme-aware per-window opacity controls, global defaults, persistent per-app rul
 2. **Per-app rule: `class` + exact `title`** (`~/.config/omarchy-win-transparency/config.json`)
 3. **Per-app rule: `class`-only** (`~/.config/omarchy-win-transparency/config.json`)
 4. **Global defaults** (when enabled)
-5. **Omarchy / Hyprland theme preset** (clears overrides via `value = "unset"`)
+5. **Omarchy / Hyprland theme preset** (resets props to `1.0` / `false` because Hyprland `0.57.2` rejects `value = "unset"` on float opacity props)
 
 ## Dependencies
 
