@@ -43,6 +43,25 @@ cp -r /path/to/Omarchy-Win-Transparency ~/.config/omarchy/plugins/io.github.esmi
 omarchy bar put io.github.esmith2078.win-alpha --section right
 ```
 
+## Removal
+
+```bash
+omarchy plugin remove io.github.esmith2078.win-alpha
+```
+
+If you installed the plugin manually or want a clean shell reload afterward:
+```bash
+rm -rf ~/.config/omarchy/plugins/io.github.esmith2078.win-alpha
+omarchy-restart-shell
+```
+
+To also remove saved rules, defaults, and session state:
+```bash
+rm -rf ~/.config/omarchy-win-transparency "${XDG_RUNTIME_DIR:-/tmp}/omarchy-win-transparency"
+```
+
+If you added keybinds or a `reapply` hook to `~/.config/hypr/bindings.lua`, remove those lines as well.
+
 ## Recommended Keybinds (`~/.config/hypr/bindings.lua`)
 
 `omarchy plugin add` does not add plugin `bin/` folders to `$PATH`, so reference the full path:
