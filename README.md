@@ -2,6 +2,8 @@
 
 Theme-aware per-window opacity controls, global defaults, persistent per-app rules, and a bar widget with popup card for Omarchy + Hyprland (0.57+).
 
+![Window Transparency preview](preview.png)
+
 ## Features
 
 - **Compact Bar Widget:** Shows the active opacity of the focused window.
