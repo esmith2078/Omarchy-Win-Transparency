@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.esmith2078.win-alpha",
+  "name": "Window Transparency",
+  "version": "0.1.0",
+  "author": "Eric Smith",
+  "description": "Theme-aware per-window opacity controls, global defaults, bar widget, and persistent app rules for Hyprland.",
+  "license": "MIT",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Window Transparency",
+    "description": "Theme-aware per-window opacity controls, global defaults, and persistent app rules for Hyprland.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

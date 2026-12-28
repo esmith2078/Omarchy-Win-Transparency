@@ -1,0 +1,788 @@
+#!/bin/bash
+
+set -euo pipefail
+
+CONFIG_DIR="${OMARCHY_WIN_ALPHA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-win-transparency}"
+RUNTIME_DIR="${OMARCHY_WIN_ALPHA_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/omarchy-win-transparency}"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+SESSION_FILE="$RUNTIME_DIR/session.json"
+LOCK_FILE="$RUNTIME_DIR/state.lock"
+
+DEFAULT_CONFIG='{
+  "themeSync": true,
+  "globalDefaults": {
+    "enabled": false,
+    "active": 0.90,
+    "inactive": 0.78,
+    "applyToExisting": true
+  },
+  "perThemeDefaults": {},
+  "rules": []
+}'
+
+ensure_dirs() {
+  mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR"
+}
+
+acquire_lock() {
+  ensure_dirs
+  exec 9>"$LOCK_FILE"
+  flock 9
+}
+
+atomic_write() {
+  local target="$1"
+  local content="$2"
+  local dir tmp
+  dir="$(dirname "$target")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "$dir/.tmp.XXXXXX")"
+  printf '%s\n' "$content" > "$tmp"
+  mv -f "$tmp" "$target"
+}
+
+read_config() {
+  if [[ -f "$CONFIG_FILE" ]]; then
+    jq -c '
+      {
+        themeSync: (if has("themeSync") then (.themeSync | if . == false then false else true end) else true end),
+        globalDefaults: {
+          enabled: ((.globalDefaults.enabled // false) == true),
+          active: (((.globalDefaults.active // 0.90) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end),
+          inactive: (((.globalDefaults.inactive // 0.78) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end),
+          applyToExisting: (if (.globalDefaults | type == "object" and has("applyToExisting")) then (.globalDefaults.applyToExisting == true) else true end)
+        },
+        perThemeDefaults: (.perThemeDefaults // {}),
+        rules: (
+          (.rules // [])
+          | map(select(type == "object" and (.class // "") != ""))
+          | map({
+              class: (.class | tostring),
+              title: ((.title // "") | tostring),
+              active: (((.active // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end),
+              inactive: (((.inactive // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end)
+            })
+        )
+      }
+    ' "$CONFIG_FILE" 2>/dev/null || printf '%s\n' "$DEFAULT_CONFIG"
+  else
+    printf '%s\n' "$DEFAULT_CONFIG"
+  fi
+}
+
+read_session() {
+  if [[ -f "$SESSION_FILE" ]]; then
+    jq -c 'if type == "object" then . else {} end' "$SESSION_FILE" 2>/dev/null || printf '{}\n'
+  else
+    printf '{}\n'
+  fi
+}
+
+clamp_opacity() {
+  local val="$1"
+  awk -v v="$val" 'BEGIN {
+    if (v + 0 != v || v == "") { print "1.00"; exit }
+    n = v + 0
+    if (n < 0.10) n = 0.10
+    if (n > 1.00) n = 1.00
+    printf "%.2f\n", n
+  }'
+}
+
+normalize_addr() {
+  local raw="${1:-}"
+  raw="${raw#address:}"
+  raw="${raw,,}"
+  raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+  [[ -n "$raw" ]] || { printf ''; return 0; }
+  if [[ "$raw" != 0x* ]]; then
+    raw="0x$raw"
+  fi
+  if [[ "$raw" =~ ^0x[0-9a-f]+$ ]]; then
+    printf '%s' "$raw"
+  else
+    printf ''
+  fi
+}
+
+parse_bool() {
+  local raw="${1:-}"
+  case "${raw,,}" in
+    true|1|yes|on) printf 'true' ;;
+    false|0|no|off) printf 'false' ;;
+    *) return 1 ;;
+  esac
+}
+
+omarchy_mode() {
+  local toggles_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/toggles/hypr"
+  if [[ -f "$toggles_dir/window-opaque.lua" ]]; then
+    printf 'opaque'
+  elif [[ -f "$toggles_dir/window-glassy.lua" ]]; then
+    printf 'glassy'
+  else
+    printf 'transparent'
+  fi
+}
+
+hypr_set_prop() {
+  local addr="$1"
+  local prop="$2"
+  local value="$3"
+  hyprctl dispatch "hl.dsp.window.set_prop({ window = \"address:${addr}\", prop = \"${prop}\", value = \"${value}\" })" >/dev/null 2>&1
+}
+
+apply_window_props() {
+  local addr="$1"
+  local active="$2"
+  local inactive="$3"
+  local is_solid=0
+  awk -v a="$active" -v i="$inactive" 'BEGIN { exit !(a >= 0.999 && i >= 0.999) }' && is_solid=1 || true
+
+  hypr_set_prop "$addr" "opacity" "$active" || true
+  hypr_set_prop "$addr" "opacity_override" "true" || true
+  hypr_set_prop "$addr" "opacity_inactive" "$inactive" || true
+  hypr_set_prop "$addr" "opacity_inactive_override" "true" || true
+  if (( is_solid == 1 )); then
+    hypr_set_prop "$addr" "opaque" "true" || true
+  else
+    hypr_set_prop "$addr" "opaque" "false" || true
+  fi
+}
+
+unset_window_props() {
+  local addr="$1"
+  hypr_set_prop "$addr" "opacity" "1.0" || true
+  hypr_set_prop "$addr" "opacity_inactive" "1.0" || true
+  hypr_set_prop "$addr" "opacity_override" "false" || true
+  hypr_set_prop "$addr" "opacity_inactive_override" "false" || true
+  hypr_set_prop "$addr" "opaque" "false" || true
+}
+
+get_active_window_json() {
+  hyprctl activewindow -j 2>/dev/null || printf '{}'
+}
+
+get_clients_json() {
+  hyprctl clients -j 2>/dev/null || printf '[]'
+}
+
+get_live_opacity() {
+  local addr="$1"
+  local prop="$2"
+  local raw
+  raw="$(hyprctl getprop "address:$addr" "$prop" 2>/dev/null || printf '')"
+  raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+  if [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    clamp_opacity "$raw"
+  else
+    printf '1.00'
+  fi
+}
+
+# Resolves effective opacity for a window against the 5-tier priority stack.
+# Outputs JSON: {"active":0.8,"inactive":0.7,"source":"session|rule|global|theme"}
+resolve_window_opacity() {
+  local addr="$1"
+  local win_class="$2"
+  local win_title="$3"
+  local cfg="$4"
+  local sess="$5"
+
+  jq -n -c \
+    --arg addr "$addr" \
+    --arg cls "$win_class" \
+    --arg title "$win_title" \
+    --argjson cfg "$cfg" \
+    --argjson sess "$sess" '
+    def clamp: if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end;
+    if ($addr != "" and ($sess | has($addr)) and ($sess[$addr] | type == "object")) then
+      {
+        active: (($sess[$addr].active // 1.0) | tonumber | clamp),
+        inactive: (($sess[$addr].inactive // 1.0) | tonumber | clamp),
+        source: "session"
+      }
+    else
+      (
+        ($cfg.rules // [])
+        | map(select(.class == $cls and (.title // "") != "" and .title == $title))
+        | .[0]
+      ) as $exact_rule
+      | if $exact_rule != null then
+          {
+            active: ($exact_rule.active | tonumber | clamp),
+            inactive: ($exact_rule.inactive | tonumber | clamp),
+            source: "rule"
+          }
+        else
+          (
+            ($cfg.rules // [])
+            | map(select(.class == $cls and (.title // "") == ""))
+            | .[0]
+          ) as $class_rule
+          | if $class_rule != null then
+              {
+                active: ($class_rule.active | tonumber | clamp),
+                inactive: ($class_rule.inactive | tonumber | clamp),
+                source: "rule"
+              }
+            elif ($cfg.globalDefaults.enabled == true) then
+              {
+                active: ($cfg.globalDefaults.active | tonumber | clamp),
+                inactive: ($cfg.globalDefaults.inactive | tonumber | clamp),
+                source: "global"
+              }
+            else
+              {
+                active: null,
+                inactive: null,
+                source: "theme"
+              }
+            end
+        end
+    end
+  '
+}
+
+build_status_json() {
+  local ok="${1:-true}"
+  local err="${2:-}"
+  local target_addr="${3:-}"
+  local cfg="$4"
+  local sess="$5"
+  local mode
+  mode="$(omarchy_mode)"
+
+  local win_json="{}"
+  local addr="" cls="" title=""
+  if [[ -n "$target_addr" ]]; then
+    local clients
+    clients="$(get_clients_json)"
+    win_json="$(printf '%s' "$clients" | jq -c --arg a "$target_addr" 'map(select((.address // "" | ascii_downcase) == $a)) | .[0] // {}')"
+  else
+    win_json="$(get_active_window_json)"
+  fi
+
+  addr="$(normalize_addr "$(printf '%s' "$win_json" | jq -r '.address // empty')")"
+  cls="$(printf '%s' "$win_json" | jq -r '.class // empty')"
+  title="$(printf '%s' "$win_json" | jq -r '.title // empty')"
+
+  if [[ -z "$addr" ]]; then
+    local final_ok="false"
+    local final_err="${err:-No focused window}"
+    jq -n -c \
+      --argjson ok "$final_ok" \
+      --arg err "$final_err" \
+      --arg mode "$mode" \
+      --argjson cfg "$cfg" '
+      {
+        ok: $ok,
+        error: $err,
+        window: null,
+        active: 1.00,
+        inactive: 1.00,
+        source: "theme",
+        themeSync: $cfg.themeSync,
+        globalDefaults: $cfg.globalDefaults,
+        rules: $cfg.rules,
+        omarchyMode: $mode
+      }'
+    return 0
+  fi
+
+  local resolved source active inactive
+  resolved="$(resolve_window_opacity "$addr" "$cls" "$title" "$cfg" "$sess")"
+  source="$(printf '%s' "$resolved" | jq -r '.source')"
+  if [[ "$source" == "theme" ]]; then
+    active="$(get_live_opacity "$addr" "opacity")"
+    inactive="$(get_live_opacity "$addr" "opacity_inactive")"
+  else
+    active="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.active')")"
+    inactive="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.inactive')")"
+  fi
+
+  jq -n -c \
+    --argjson ok "$ok" \
+    --arg err "$err" \
+    --arg addr "$addr" \
+    --arg cls "$cls" \
+    --arg title "$title" \
+    --argjson active "$active" \
+    --argjson inactive "$inactive" \
+    --arg source "$source" \
+    --arg mode "$mode" \
+    --argjson cfg "$cfg" '
+    {
+      ok: $ok,
+      error: $err,
+      window: {
+        address: $addr,
+        class: $cls,
+        title: $title
+      },
+      active: $active,
+      inactive: $inactive,
+      source: $source,
+      themeSync: $cfg.themeSync,
+      globalDefaults: $cfg.globalDefaults,
+      rules: $cfg.rules,
+      omarchyMode: $mode
+    }'
+}
+
+error_json() {
+  local msg="$1"
+  local cfg="$2"
+  local mode
+  mode="$(omarchy_mode)"
+  jq -n -c \
+    --arg err "$msg" \
+    --arg mode "$mode" \
+    --argjson cfg "$cfg" '
+    {
+      ok: false,
+      error: $err,
+      window: null,
+      active: 1.00,
+      inactive: 1.00,
+      source: "theme",
+      themeSync: $cfg.themeSync,
+      globalDefaults: $cfg.globalDefaults,
+      rules: $cfg.rules,
+      omarchyMode: $mode
+    }'
+}
+
+apply_resolved_to_window() {
+  local addr="$1"
+  local cls="$2"
+  local title="$3"
+  local cfg="$4"
+  local sess="$5"
+
+  local resolved source active inactive
+  resolved="$(resolve_window_opacity "$addr" "$cls" "$title" "$cfg" "$sess")"
+  source="$(printf '%s' "$resolved" | jq -r '.source')"
+  if [[ "$source" == "theme" ]]; then
+    unset_window_props "$addr"
+  else
+    active="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.active')")"
+    inactive="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.inactive')")"
+    apply_window_props "$addr" "$active" "$inactive"
+  fi
+}
+
+reapply_all() {
+  local cfg="$1"
+  local sess="$2"
+  local clients live_addrs pruned_sess
+
+  clients="$(get_clients_json)"
+  live_addrs="$(printf '%s' "$clients" | jq -c '[.[] | (.address // "" | ascii_downcase) | select(length > 0)]')"
+  pruned_sess="$(printf '%s' "$sess" | jq -c --argjson live "$live_addrs" 'with_entries(select((.key | ascii_downcase) as $k | ($live | index($k)) != null))')"
+
+  if [[ "$pruned_sess" != "$sess" ]]; then
+    atomic_write "$SESSION_FILE" "$pruned_sess"
+    sess="$pruned_sess"
+  fi
+
+  local row addr cls title
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    addr="$(normalize_addr "$(printf '%s' "$row" | jq -r '.address // empty')")"
+    cls="$(printf '%s' "$row" | jq -r '.class // empty')"
+    title="$(printf '%s' "$row" | jq -r '.title // empty')"
+    [[ -n "$addr" ]] || continue
+    apply_resolved_to_window "$addr" "$cls" "$title" "$cfg" "$sess"
+  done < <(printf '%s' "$clients" | jq -c '.[]')
+
+  printf '%s' "$sess"
+}
+
+cmd="${1:-status}"
+shift || true
+
+want_json=0
+if [[ "$cmd" == "status" ]]; then
+  want_json=1
+fi
+
+args=()
+while (( $# > 0 )); do
+  case "$1" in
+    --json) want_json=1; shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+
+case "$cmd" in
+  status)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  set)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr=""
+    pos=()
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --address)
+          i=$((i + 1))
+          target_addr="$(normalize_addr "${args[$i]:-}")"
+          ;;
+        *) pos+=("${args[$i]}") ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if (( ${#pos[@]} < 1 )); then
+      error_json "Usage: set <active> [inactive] [--address ADDR]" "$cfg"
+      exit 0
+    fi
+
+    active="$(clamp_opacity "${pos[0]}")"
+    inactive="$(clamp_opacity "${pos[1]:-${pos[0]}}")"
+
+    if [[ -z "$target_addr" ]]; then
+      target_addr="$(normalize_addr "$(get_active_window_json | jq -r '.address // empty')")"
+    fi
+    if [[ -z "$target_addr" ]]; then
+      error_json "No focused window" "$cfg"
+      exit 0
+    fi
+
+    sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" --argjson act "$active" --argjson inact "$inactive" '.[$a] = {active: $act, inactive: $inact}')"
+    atomic_write "$SESSION_FILE" "$sess"
+    apply_window_props "$target_addr" "$active" "$inactive"
+    build_status_json true "" "$target_addr" "$cfg" "$sess"
+    ;;
+
+  step)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr=""
+    delta=""
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --address)
+          i=$((i + 1))
+          target_addr="$(normalize_addr "${args[$i]:-}")"
+          ;;
+        *) [[ -z "$delta" ]] && delta="${args[$i]}" ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$delta" ]]; then
+      error_json "Usage: step <delta> [--address ADDR]" "$cfg"
+      exit 0
+    fi
+
+    if [[ -z "$target_addr" ]]; then
+      win_json="$(get_active_window_json)"
+    else
+      win_json="$(get_clients_json | jq -c --arg a "$target_addr" 'map(select((.address // "" | ascii_downcase) == $a)) | .[0] // {}')"
+    fi
+    target_addr="$(normalize_addr "$(printf '%s' "$win_json" | jq -r '.address // empty')")"
+    cls="$(printf '%s' "$win_json" | jq -r '.class // empty')"
+    title="$(printf '%s' "$win_json" | jq -r '.title // empty')"
+
+    if [[ -z "$target_addr" ]]; then
+      error_json "No focused window" "$cfg"
+      exit 0
+    fi
+
+    resolved="$(resolve_window_opacity "$target_addr" "$cls" "$title" "$cfg" "$sess")"
+    source="$(printf '%s' "$resolved" | jq -r '.source')"
+    if [[ "$source" == "theme" ]]; then
+      cur_act="$(get_live_opacity "$target_addr" "opacity")"
+      cur_inact="$(get_live_opacity "$target_addr" "opacity_inactive")"
+    else
+      cur_act="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.active')")"
+      cur_inact="$(clamp_opacity "$(printf '%s' "$resolved" | jq -r '.inactive')")"
+    fi
+
+    new_act="$(awk -v c="$cur_act" -v d="$delta" 'BEGIN { v = c + d; if (v < 0.10) v = 0.10; if (v > 1.00) v = 1.00; printf "%.2f\n", v }')"
+    new_inact="$(awk -v c="$cur_inact" -v d="$delta" 'BEGIN { v = c + d; if (v < 0.10) v = 0.10; if (v > 1.00) v = 1.00; printf "%.2f\n", v }')"
+
+    sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" --argjson act "$new_act" --argjson inact "$new_inact" '.[$a] = {active: $act, inactive: $inact}')"
+    atomic_write "$SESSION_FILE" "$sess"
+    apply_window_props "$target_addr" "$new_act" "$new_inact"
+    build_status_json true "" "$target_addr" "$cfg" "$sess"
+    ;;
+
+  toggle-solid)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr=""
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --address)
+          i=$((i + 1))
+          target_addr="$(normalize_addr "${args[$i]:-}")"
+          ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$target_addr" ]]; then
+      win_json="$(get_active_window_json)"
+    else
+      win_json="$(get_clients_json | jq -c --arg a "$target_addr" 'map(select((.address // "" | ascii_downcase) == $a)) | .[0] // {}')"
+    fi
+    target_addr="$(normalize_addr "$(printf '%s' "$win_json" | jq -r '.address // empty')")"
+    cls="$(printf '%s' "$win_json" | jq -r '.class // empty')"
+    title="$(printf '%s' "$win_json" | jq -r '.title // empty')"
+
+    if [[ -z "$target_addr" ]]; then
+      error_json "No focused window" "$cfg"
+      exit 0
+    fi
+
+    is_solid_session="$(printf '%s' "$sess" | jq -r --arg a "$target_addr" 'if (has($a) and ($a != "") and (.[$a].active >= 0.995) and (.[$a].inactive >= 0.995)) then "true" else "false" end')"
+    if [[ "$is_solid_session" == "true" ]]; then
+      sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" 'del(.[$a])')"
+      atomic_write "$SESSION_FILE" "$sess"
+      apply_resolved_to_window "$target_addr" "$cls" "$title" "$cfg" "$sess"
+    else
+      sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" '.[$a] = {active: 1.00, inactive: 1.00}')"
+      atomic_write "$SESSION_FILE" "$sess"
+      apply_window_props "$target_addr" "1.00" "1.00"
+    fi
+    build_status_json true "" "$target_addr" "$cfg" "$sess"
+    ;;
+
+  reset)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr=""
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --address)
+          i=$((i + 1))
+          target_addr="$(normalize_addr "${args[$i]:-}")"
+          ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$target_addr" ]]; then
+      win_json="$(get_active_window_json)"
+    else
+      win_json="$(get_clients_json | jq -c --arg a "$target_addr" 'map(select((.address // "" | ascii_downcase) == $a)) | .[0] // {}')"
+    fi
+    target_addr="$(normalize_addr "$(printf '%s' "$win_json" | jq -r '.address // empty')")"
+    cls="$(printf '%s' "$win_json" | jq -r '.class // empty')"
+    title="$(printf '%s' "$win_json" | jq -r '.title // empty')"
+
+    if [[ -z "$target_addr" ]]; then
+      error_json "No focused window" "$cfg"
+      exit 0
+    fi
+
+    sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" 'del(.[$a])')"
+    atomic_write "$SESSION_FILE" "$sess"
+    apply_resolved_to_window "$target_addr" "$cls" "$title" "$cfg" "$sess"
+    build_status_json true "" "$target_addr" "$cfg" "$sess"
+    ;;
+
+  rule-add)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    r_class=""
+    r_title=""
+    r_active=""
+    r_inactive=""
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --class) i=$((i + 1)); r_class="${args[$i]:-}" ;;
+        --title) i=$((i + 1)); r_title="${args[$i]:-}" ;;
+        --active) i=$((i + 1)); r_active="${args[$i]:-}" ;;
+        --inactive) i=$((i + 1)); r_inactive="${args[$i]:-}" ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$r_class" || -z "$r_active" || -z "$r_inactive" ]]; then
+      error_json "Usage: rule-add --class CLASS [--title TITLE] --active A --inactive I" "$cfg"
+      exit 0
+    fi
+
+    r_active="$(clamp_opacity "$r_active")"
+    r_inactive="$(clamp_opacity "$r_inactive")"
+
+    cfg="$(printf '%s' "$cfg" | jq -c \
+      --arg cls "$r_class" \
+      --arg title "$r_title" \
+      --argjson act "$r_active" \
+      --argjson inact "$r_inactive" '
+      .rules = (
+        [(.rules // [])[] | select((.class == $cls and (.title // "") == $title) | not)]
+        + [{class: $cls, title: $title, active: $act, inactive: $inact}]
+      )
+    ')"
+    atomic_write "$CONFIG_FILE" "$cfg"
+
+    clients="$(get_clients_json)"
+    while IFS= read -r row; do
+      [[ -n "$row" ]] || continue
+      addr="$(normalize_addr "$(printf '%s' "$row" | jq -r '.address // empty')")"
+      cls="$(printf '%s' "$row" | jq -r '.class // empty')"
+      title="$(printf '%s' "$row" | jq -r '.title // empty')"
+      [[ -n "$addr" && "$cls" == "$r_class" ]] || continue
+      if [[ -z "$r_title" || "$title" == "$r_title" ]]; then
+        apply_resolved_to_window "$addr" "$cls" "$title" "$cfg" "$sess"
+      fi
+    done < <(printf '%s' "$clients" | jq -c '.[]')
+
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  rule-remove)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    r_class=""
+    r_title=""
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --class) i=$((i + 1)); r_class="${args[$i]:-}" ;;
+        --title) i=$((i + 1)); r_title="${args[$i]:-}" ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$r_class" ]]; then
+      error_json "Usage: rule-remove --class CLASS [--title TITLE]" "$cfg"
+      exit 0
+    fi
+
+    cfg="$(printf '%s' "$cfg" | jq -c --arg cls "$r_class" --arg title "$r_title" '
+      .rules = [(.rules // [])[] | select((.class == $cls and (.title // "") == $title) | not)]
+    ')"
+    atomic_write "$CONFIG_FILE" "$cfg"
+    sess="$(reapply_all "$cfg" "$sess")"
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  global-set)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    g_enabled=""
+    g_active=""
+    g_inactive=""
+    g_apply="true"
+    i=0
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --enabled) i=$((i + 1)); g_enabled="${args[$i]:-}" ;;
+        --active) i=$((i + 1)); g_active="${args[$i]:-}" ;;
+        --inactive) i=$((i + 1)); g_inactive="${args[$i]:-}" ;;
+        --apply-existing) i=$((i + 1)); g_apply="${args[$i]:-true}" ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ -z "$g_enabled" || -z "$g_active" || -z "$g_inactive" ]]; then
+      error_json "Usage: global-set --enabled true|false --active A --inactive I [--apply-existing true|false]" "$cfg"
+      exit 0
+    fi
+
+    g_enabled="$(parse_bool "$g_enabled")" || { error_json "Invalid --enabled value" "$cfg"; exit 0; }
+    g_apply="$(parse_bool "$g_apply")" || { error_json "Invalid --apply-existing value" "$cfg"; exit 0; }
+    g_active="$(clamp_opacity "$g_active")"
+    g_inactive="$(clamp_opacity "$g_inactive")"
+
+    cfg="$(printf '%s' "$cfg" | jq -c \
+      --argjson en "$g_enabled" \
+      --argjson act "$g_active" \
+      --argjson inact "$g_inactive" \
+      --argjson ae "$g_apply" '
+      .globalDefaults = {
+        enabled: $en,
+        active: $act,
+        inactive: $inact,
+        applyToExisting: $ae
+      }
+    ')"
+    atomic_write "$CONFIG_FILE" "$cfg"
+
+    if [[ "$g_apply" == "true" ]]; then
+      sess="$(reapply_all "$cfg" "$sess")"
+    fi
+
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  theme-sync)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    val="$(parse_bool "${args[0]:-}")" || { error_json "Usage: theme-sync <true|false>" "$cfg"; exit 0; }
+    cfg="$(printf '%s' "$cfg" | jq -c --argjson ts "$val" '.themeSync = $ts')"
+    atomic_write "$CONFIG_FILE" "$cfg"
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  apply-window)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr="$(normalize_addr "${args[0]:-}")"
+    if [[ -z "$target_addr" ]]; then
+      error_json "Usage: apply-window <address>" "$cfg"
+      exit 0
+    fi
+    win_json="$(get_clients_json | jq -c --arg a "$target_addr" 'map(select((.address // "" | ascii_downcase) == $a)) | .[0] // {}')"
+    addr="$(normalize_addr "$(printf '%s' "$win_json" | jq -r '.address // empty')")"
+    cls="$(printf '%s' "$win_json" | jq -r '.class // empty')"
+    title="$(printf '%s' "$win_json" | jq -r '.title // empty')"
+    if [[ -n "$addr" ]]; then
+      apply_resolved_to_window "$addr" "$cls" "$title" "$cfg" "$sess"
+    fi
+    build_status_json true "" "$addr" "$cfg" "$sess"
+    ;;
+
+  prune-window)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    target_addr="$(normalize_addr "${args[0]:-}")"
+    if [[ -n "$target_addr" ]]; then
+      sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" 'del(.[$a])')"
+      atomic_write "$SESSION_FILE" "$sess"
+    fi
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  reapply)
+    acquire_lock
+    cfg="$(read_config)"
+    sess="$(read_session)"
+    sess="$(reapply_all "$cfg" "$sess")"
+    build_status_json true "" "" "$cfg" "$sess"
+    ;;
+
+  *)
+    acquire_lock
+    cfg="$(read_config)"
+    error_json "Unknown subcommand: $cmd" "$cfg"
+    exit 0
+    ;;
+esac
