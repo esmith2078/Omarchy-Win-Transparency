@@ -1,4 +1,4 @@
-# Window Transparency (`io.github.esmith2078.win-alpha`)
+# Window Transparency
 
 Theme-aware per-window opacity controls, global defaults, persistent per-app rules, and a bar widget with popup card for Omarchy + Hyprland (0.57+).
 
