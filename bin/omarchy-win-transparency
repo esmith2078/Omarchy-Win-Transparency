@@ -14,11 +14,19 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 SESSION_FILE="$RUNTIME_DIR/session.json"
 LOCK_FILE="$RUNTIME_DIR/state.lock"
 
-MAX_STATE_BYTES=131072
+MAX_STATE_BYTES=65536
 READ_ERROR=""
-BOUNDED_CONTENT=""
+READ_TMP=""
 CFG_DATA=""
 SESS_DATA=""
+
+cleanup_read_tmp() {
+  if [[ -n "$READ_TMP" ]]; then
+    rm -f "$READ_TMP"
+    READ_TMP=""
+  fi
+}
+trap cleanup_read_tmp EXIT
 
 DEFAULT_CONFIG='{
   "themeSync": true,
@@ -83,15 +91,15 @@ atomic_write() {
   fi
 }
 
-# Sets BOUNDED_CONTENT on success.
+# Copies at most MAX_STATE_BYTES original bytes into READ_TMP on success.
 # Returns: 0 = read OK, 2 = file does not exist, 1 = error (READ_ERROR set).
 read_bounded_file() {
   local path="$1"
   local label="$2"
   local max_bytes="$MAX_STATE_BYTES"
 
+  cleanup_read_tmp
   READ_ERROR=""
-  BOUNDED_CONTENT=""
 
   if [[ ! -e "$path" && ! -L "$path" ]]; then
     return 2
@@ -101,7 +109,7 @@ read_bounded_file() {
     return 1
   fi
 
-  local size actual_size content
+  local size actual_size nul_count
   if ! size="$(stat -c '%s' -- "$path" 2>/dev/null)"; then
     READ_ERROR="Failed to inspect $label file"
     return 1
@@ -111,23 +119,42 @@ read_bounded_file() {
     return 1
   fi
 
-  # Read at most max_bytes + 1 (sentinel preserves trailing newlines for exact size check).
-  if ! content="$(head -c "$((max_bytes + 1))" -- "$path" 2>/dev/null; printf 'x')"; then
-    READ_ERROR="Failed to read $label file"
-    return 1
-  fi
-  content="${content%x}"
-  actual_size="$(printf '%s' "$content" | wc -c)"
-  if (( actual_size > max_bytes )); then
-    READ_ERROR="$label file exceeds ${max_bytes} bytes"
-    return 1
-  fi
-  if [[ -z "${content//[[:space:]]/}" ]]; then
-    READ_ERROR="$label file is empty or unreadable"
+  if ! READ_TMP="$(mktemp "$RUNTIME_DIR/.read.XXXXXX" 2>/dev/null)"; then
+    READ_ERROR="Failed to allocate buffer for $label file"
     return 1
   fi
 
-  BOUNDED_CONTENT="$content"
+  # Read at most max_bytes + 1 original bytes directly to a file so head's exit
+  # status is checked directly and NUL bytes / trailing newlines are preserved.
+  if ! head -c "$((max_bytes + 1))" -- "$path" > "$READ_TMP" 2>/dev/null; then
+    cleanup_read_tmp
+    READ_ERROR="Failed to read $label file"
+    return 1
+  fi
+
+  if ! actual_size="$(stat -c '%s' -- "$READ_TMP" 2>/dev/null)"; then
+    cleanup_read_tmp
+    READ_ERROR="Failed to measure $label file"
+    return 1
+  fi
+  if (( actual_size == 0 )); then
+    cleanup_read_tmp
+    READ_ERROR="$label file is empty or unreadable"
+    return 1
+  fi
+  if (( actual_size > max_bytes )); then
+    cleanup_read_tmp
+    READ_ERROR="$label file exceeds ${max_bytes} bytes"
+    return 1
+  fi
+
+  nul_count="$(tr -cd '\0' < "$READ_TMP" | wc -c)"
+  if (( nul_count > 0 )); then
+    cleanup_read_tmp
+    READ_ERROR="$label file contains invalid NUL bytes"
+    return 1
+  fi
+
   return 0
 }
 
@@ -144,8 +171,9 @@ read_config() {
   fi
 
   local parsed
-  if ! parsed="$(printf '%s' "$BOUNDED_CONTENT" | jq -e -c '
-    if type != "object" then error("config root must be an object") else . end
+  if ! parsed="$(jq -s -e -c '
+    if length != 1 then error("config must contain exactly one JSON object") else .[0] end
+    | if type != "object" then error("config root must be an object") else . end
     | if (has("globalDefaults") and (.globalDefaults | type != "object")) then error("globalDefaults must be an object") else . end
     | if (has("perThemeDefaults") and (.perThemeDefaults | type != "object")) then error("perThemeDefaults must be an object") else . end
     | if (has("rules") and (.rules | type != "array")) then error("rules must be an array") else . end
@@ -169,11 +197,13 @@ read_config() {
             })
         )
       }
-  ' 2>/dev/null)"; then
+  ' -- "$READ_TMP" 2>/dev/null)"; then
+    cleanup_read_tmp
     READ_ERROR="Invalid config.json; refusing to overwrite"
     return 1
   fi
 
+  cleanup_read_tmp
   CFG_DATA="$parsed"
 }
 
@@ -190,8 +220,9 @@ read_session() {
   fi
 
   local parsed
-  if ! parsed="$(printf '%s' "$BOUNDED_CONTENT" | jq -e -c '
-    if type != "object" then error("session root must be an object") else . end
+  if ! parsed="$(jq -s -e -c '
+    if length != 1 then error("session must contain exactly one JSON object") else .[0] end
+    | if type != "object" then error("session root must be an object") else . end
     | with_entries(
         if (.value | type) != "object" then error("session entry must be an object") else . end
         | .value = {
@@ -199,11 +230,13 @@ read_session() {
             inactive: (((.value.inactive // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end)
           }
       )
-  ' 2>/dev/null)"; then
+  ' -- "$READ_TMP" 2>/dev/null)"; then
+    cleanup_read_tmp
     READ_ERROR="Invalid session.json; refusing to overwrite"
     return 1
   fi
 
+  cleanup_read_tmp
   SESS_DATA="$parsed"
 }
 
@@ -303,7 +336,7 @@ unset_window_props() {
 
 get_active_window_json() {
   local out
-  if out="$(hyprctl activewindow -j 2>/dev/null)" && printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  if out="$(hyprctl activewindow -j 2>/dev/null)" && printf '%s' "$out" | jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
     printf '%s' "$out"
   else
     printf '{}'
@@ -312,7 +345,7 @@ get_active_window_json() {
 
 get_clients_json() {
   local out
-  if out="$(hyprctl clients -j 2>/dev/null)" && printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  if out="$(hyprctl clients -j 2>/dev/null)" && printf '%s' "$out" | jq -s -e 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1; then
     printf '%s' "$out"
   else
     printf '[]'
@@ -530,7 +563,7 @@ reapply_all() {
   local clients live_addrs pruned_sess
 
   SESS_DATA="$sess"
-  if ! clients="$(hyprctl clients -j 2>/dev/null)" || ! printf '%s' "$clients" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  if ! clients="$(hyprctl clients -j 2>/dev/null)" || ! printf '%s' "$clients" | jq -s -e 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1; then
     return 0
   fi
 
