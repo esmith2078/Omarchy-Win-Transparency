@@ -27,7 +27,10 @@ ensure_dirs() {
 acquire_lock() {
   ensure_dirs
   exec 9>"$LOCK_FILE"
-  flock 9
+  if ! flock -w 4 9; then
+    printf '{"ok":false,"error":"Timed out waiting for lock"}\n'
+    exit 1
+  fi
 }
 
 atomic_write() {

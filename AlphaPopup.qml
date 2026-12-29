@@ -119,7 +119,7 @@ PopupCard {
           }
           Text {
             textFormat: Text.PlainText
-            text: root.t("panel.version").arg("0.1.0")
+            text: root.t("panel.version").arg("0.1.1")
             color: Commons.Color.muted
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption

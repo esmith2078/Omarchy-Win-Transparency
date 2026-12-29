@@ -32,11 +32,19 @@ BarWidget {
   property bool statusIsError: false
   property bool busy: false
 
+  readonly property int maxCliQueueSize: 16
+  readonly property int cliTimeoutMs: 5000
+  readonly property int maxCliOutputBytes: Model.MAX_JSON_BYTES
+
   property real _pendingWheelDelta: 0
   property var _cliQueue: []
   property bool _cliRunning: false
   property string _activeJobTag: ""
   property bool _activeJobIsMutation: false
+  property string _stdoutBuffer: ""
+  property int _stdoutBytes: 0
+  property bool _stdoutOverflow: false
+  property bool _cliTimedOut: false
 
   readonly property string cliPath: {
     var url = String(Qt.resolvedUrl("bin/omarchy-win-transparency"))
@@ -87,20 +95,73 @@ BarWidget {
     enqueueCli(args, !!isMutation, tag || "cmd")
   }
 
+  function isBackgroundJob(job) {
+    return !job.isMutation || job.tag === "apply-window" || job.tag === "prune-window"
+  }
+
+  function utf8ByteLength(text) {
+    if (!text) return 0
+    var bytes = 0
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i)
+      if (code < 0x80) bytes += 1
+      else if (code < 0x800) bytes += 2
+      else if (code >= 0xD800 && code <= 0xDBFF) { bytes += 4; i++ }
+      else bytes += 3
+    }
+    return bytes
+  }
+
+  function terminateActiveProcess() {
+    if (cliProcess.running) {
+      cliProcess.signal(15)
+      if (!cliKillTimer.running) cliKillTimer.restart()
+    }
+  }
+
   function enqueueCli(args, isMutation, tag) {
     if (!Array.isArray(args) || args.length === 0) return
-    if (!isMutation && tag === "status") {
-      // Coalesce duplicate status refreshes already queued.
-      for (var i = 0; i < _cliQueue.length; i++) {
-        if (_cliQueue[i].tag === "status") return
-      }
-    }
-    var nextQueue = _cliQueue.slice()
-    nextQueue.push({
+    var normalizedTag = String(tag || "cmd")
+    var job = {
       args: args.slice(),
       isMutation: !!isMutation,
-      tag: String(tag || "cmd")
-    })
+      tag: normalizedTag
+    }
+
+    // Coalesce duplicate status/reapply/window-event jobs already queued.
+    for (var i = 0; i < _cliQueue.length; i++) {
+      var queued = _cliQueue[i]
+      if (!job.isMutation && (normalizedTag === "status" || normalizedTag === "reapply") && queued.tag === normalizedTag) {
+        return
+      }
+      if ((normalizedTag === "apply-window" || normalizedTag === "prune-window")
+          && queued.tag === normalizedTag
+          && queued.args.length > 1
+          && job.args.length > 1
+          && String(queued.args[1]) === String(job.args[1])) {
+        return
+      }
+    }
+
+    var nextQueue = _cliQueue.slice()
+    if (nextQueue.length >= root.maxCliQueueSize) {
+      var evictIdx = -1
+      for (var j = 0; j < nextQueue.length; j++) {
+        if (isBackgroundJob(nextQueue[j])) {
+          evictIdx = j
+          break
+        }
+      }
+      if (evictIdx >= 0) {
+        nextQueue.splice(evictIdx, 1)
+      } else if (isBackgroundJob(job)) {
+        return
+      } else {
+        nextQueue.shift()
+      }
+    }
+
+    nextQueue.push(job)
     _cliQueue = nextQueue
     pumpCliQueue()
   }
@@ -113,12 +174,17 @@ BarWidget {
     _cliRunning = true
     _activeJobTag = job.tag
     _activeJobIsMutation = job.isMutation
+    _stdoutBuffer = ""
+    _stdoutBytes = 0
+    _stdoutOverflow = false
+    _cliTimedOut = false
     root.busy = job.isMutation
 
     var cmd = [root.cliPath]
     for (var i = 0; i < job.args.length; i++) cmd.push(String(job.args[i]))
     cliProcess.command = cmd
     cliProcess.running = true
+    cliTimeoutTimer.restart()
   }
 
   function applyParsedStatus(parsed, tag, isMutation) {
@@ -127,22 +193,25 @@ BarWidget {
     root.rules = parsed.rules
     root.omarchyMode = parsed.omarchyMode
 
-    if (parsed.window && parsed.window.address) {
-      root.hasFocusedWindow = true
-      root.focusedAddress = parsed.window.address
-      root.focusedClass = parsed.window.class
-      root.focusedTitle = parsed.window.title
-      root.activeOpacity = parsed.active
-      root.inactiveOpacity = parsed.inactive
-      root.sourceTier = parsed.source
-    } else if (tag === "status" || tag === "set" || tag === "step" || tag === "toggle-solid" || tag === "reset") {
-      root.hasFocusedWindow = false
-      root.focusedAddress = ""
-      root.focusedClass = ""
-      root.focusedTitle = ""
-      root.activeOpacity = 1.0
-      root.inactiveOpacity = 1.0
-      root.sourceTier = "theme"
+    var isBackgroundWindowEvent = (tag === "apply-window" || tag === "prune-window")
+    if (!isBackgroundWindowEvent) {
+      if (parsed.window && parsed.window.address) {
+        root.hasFocusedWindow = true
+        root.focusedAddress = parsed.window.address
+        root.focusedClass = parsed.window.class
+        root.focusedTitle = parsed.window.title
+        root.activeOpacity = parsed.active
+        root.inactiveOpacity = parsed.inactive
+        root.sourceTier = parsed.source
+      } else if (tag === "status" || tag === "set" || tag === "step" || tag === "toggle-solid" || tag === "reset") {
+        root.hasFocusedWindow = false
+        root.focusedAddress = ""
+        root.focusedClass = ""
+        root.focusedTitle = ""
+        root.activeOpacity = 1.0
+        root.inactiveOpacity = 1.0
+        root.sourceTier = "theme"
+      }
     }
 
     if (!parsed.ok && parsed.error !== "" && isMutation) {
@@ -194,28 +263,91 @@ BarWidget {
     id: cliProcess
     running: false
 
-    stdout: StdioCollector {
-      id: stdoutCollector
+    stdout: SplitParser {
+      id: stdoutParser
+      splitMarker: ""
+
+      onRead: function(chunk) {
+        if (!root._cliRunning || root._stdoutOverflow || !chunk) return
+        var chunkBytes = root.utf8ByteLength(chunk)
+        if (root._stdoutBytes + chunkBytes > root.maxCliOutputBytes) {
+          root._stdoutOverflow = true
+          root._stdoutBuffer = ""
+          root.terminateActiveProcess()
+          return
+        }
+        root._stdoutBytes += chunkBytes
+        root._stdoutBuffer += chunk
+      }
     }
 
     onExited: function(exitCode) {
-      var raw = stdoutCollector.text
+      cliTimeoutTimer.stop()
+      cliKillTimer.stop()
+
+      var raw = root._stdoutBuffer
+      var overflow = root._stdoutOverflow
+      var timedOut = root._cliTimedOut
       var tag = root._activeJobTag
       var isMutation = root._activeJobIsMutation
+
+      root._stdoutBuffer = ""
+      root._stdoutBytes = 0
+      root._stdoutOverflow = false
+      root._cliTimedOut = false
       root._cliRunning = false
       root.busy = false
 
-      if (raw && raw.trim().length > 0) {
+      if (timedOut || overflow) {
+        if (isMutation) {
+          root.showStatus(stringsCatalog.t("status.error.generic"), true)
+        }
+      } else if (raw && raw.trim().length > 0) {
         var parsed = Model.parseStatusJson(raw)
         root.applyParsedStatus(parsed, tag, isMutation)
       } else if (exitCode !== 0 && isMutation) {
         root.showStatus(stringsCatalog.t("status.error.generic"), true)
       }
 
-      if (isMutation && tag !== "apply-window" && tag !== "prune-window") {
+      if (isMutation && !timedOut && !overflow && tag !== "apply-window" && tag !== "prune-window") {
         root.broadcast("refreshStatus")
       }
       root.pumpCliQueue()
+    }
+  }
+
+  Timer {
+    id: cliTimeoutTimer
+    interval: root.cliTimeoutMs
+    repeat: false
+    onTriggered: {
+      if (!root._cliRunning) return
+      root._cliTimedOut = true
+      if (!cliProcess.running) {
+        root._cliRunning = false
+        root._cliTimedOut = false
+        root._stdoutBuffer = ""
+        root._stdoutBytes = 0
+        root._stdoutOverflow = false
+        root.busy = false
+        if (root._activeJobIsMutation) {
+          root.showStatus(stringsCatalog.t("status.error.generic"), true)
+        }
+        root.pumpCliQueue()
+        return
+      }
+      root.terminateActiveProcess()
+    }
+  }
+
+  Timer {
+    id: cliKillTimer
+    interval: 1000
+    repeat: false
+    onTriggered: {
+      if (cliProcess.running) {
+        cliProcess.signal(9)
+      }
     }
   }
 
@@ -356,5 +488,12 @@ BarWidget {
 
   Component.onCompleted: {
     refreshStatus()
+  }
+
+  Component.onDestruction: {
+    _cliQueue = []
+    cliTimeoutTimer.stop()
+    cliKillTimer.stop()
+    terminateActiveProcess()
   }
 }
