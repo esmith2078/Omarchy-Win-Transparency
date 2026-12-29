@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.esmith2078.win-alpha",
   "name": "Window Transparency",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": "Eric Smith",
   "description": "Theme-aware per-window opacity controls, global defaults, bar widget, and persistent app rules for Hyprland.",
   "license": "MIT",

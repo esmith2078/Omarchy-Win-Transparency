@@ -188,6 +188,12 @@ BarWidget {
   }
 
   function applyParsedStatus(parsed, tag, isMutation) {
+    // Do not clobber existing state when the CLI reports a fatal state/lock error without full payload.
+    if (!parsed.ok && parsed.error !== "" && !parsed.window && parsed.error !== "No focused window") {
+      showStatus(parsed.error, true)
+      return
+    }
+
     root.themeSync = parsed.themeSync
     root.globalDefaults = parsed.globalDefaults
     root.rules = parsed.rules
@@ -309,7 +315,7 @@ BarWidget {
         root.showStatus(stringsCatalog.t("status.error.generic"), true)
       }
 
-      if (isMutation && !timedOut && !overflow && tag !== "apply-window" && tag !== "prune-window") {
+      if (isMutation && exitCode === 0 && !timedOut && !overflow && tag !== "apply-window" && tag !== "prune-window") {
         root.broadcast("refreshStatus")
       }
       root.pumpCliQueue()

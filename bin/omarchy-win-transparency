@@ -3,10 +3,22 @@
 set -euo pipefail
 
 CONFIG_DIR="${OMARCHY_WIN_ALPHA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-win-transparency}"
-RUNTIME_DIR="${OMARCHY_WIN_ALPHA_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/omarchy-win-transparency}"
+if [[ -n "${OMARCHY_WIN_ALPHA_RUNTIME_DIR:-}" ]]; then
+  RUNTIME_DIR="$OMARCHY_WIN_ALPHA_RUNTIME_DIR"
+elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  RUNTIME_DIR="$XDG_RUNTIME_DIR/omarchy-win-transparency"
+else
+  RUNTIME_DIR="/tmp/omarchy-win-transparency-$(id -u)"
+fi
 CONFIG_FILE="$CONFIG_DIR/config.json"
 SESSION_FILE="$RUNTIME_DIR/session.json"
 LOCK_FILE="$RUNTIME_DIR/state.lock"
+
+MAX_STATE_BYTES=131072
+READ_ERROR=""
+BOUNDED_CONTENT=""
+CFG_DATA=""
+SESS_DATA=""
 
 DEFAULT_CONFIG='{
   "themeSync": true,
@@ -21,11 +33,16 @@ DEFAULT_CONFIG='{
 }'
 
 ensure_dirs() {
-  mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR"
+  mkdir -p "$CONFIG_DIR"
+  mkdir -p -m 700 "$RUNTIME_DIR"
 }
 
 acquire_lock() {
   ensure_dirs
+  if [[ -L "$LOCK_FILE" ]]; then
+    fail_state_json "Refusing to use symlink lock file"
+    exit 1
+  fi
   exec 9>"$LOCK_FILE"
   if ! flock -w 4 9; then
     printf '{"ok":false,"error":"Timed out waiting for lock"}\n'
@@ -33,21 +50,107 @@ acquire_lock() {
   fi
 }
 
+fail_state_json() {
+  local msg="$1"
+  jq -n -c --arg err "$msg" '{ok: false, error: $err}'
+}
+
 atomic_write() {
   local target="$1"
   local content="$2"
-  local dir tmp
+  local dir tmp byte_len
+  if [[ -L "$target" ]]; then
+    fail_state_json "Refusing to write to symlink: $(basename "$target")"
+    exit 1
+  fi
+  byte_len="$(printf '%s\n' "$content" | wc -c)"
+  if (( byte_len > MAX_STATE_BYTES )); then
+    fail_state_json "State data exceeds ${MAX_STATE_BYTES} bytes"
+    exit 1
+  fi
   dir="$(dirname "$target")"
   mkdir -p "$dir"
   tmp="$(mktemp "$dir/.tmp.XXXXXX")"
-  printf '%s\n' "$content" > "$tmp"
-  mv -f "$tmp" "$target"
+  if ! printf '%s\n' "$content" > "$tmp"; then
+    rm -f "$tmp"
+    fail_state_json "Failed to write $(basename "$target")"
+    exit 1
+  fi
+  if ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    fail_state_json "Failed to replace $(basename "$target")"
+    exit 1
+  fi
+}
+
+# Sets BOUNDED_CONTENT on success.
+# Returns: 0 = read OK, 2 = file does not exist, 1 = error (READ_ERROR set).
+read_bounded_file() {
+  local path="$1"
+  local label="$2"
+  local max_bytes="$MAX_STATE_BYTES"
+
+  READ_ERROR=""
+  BOUNDED_CONTENT=""
+
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    return 2
+  fi
+  if [[ -L "$path" || ! -f "$path" ]]; then
+    READ_ERROR="Refusing to read non-regular $label file"
+    return 1
+  fi
+
+  local size actual_size content
+  if ! size="$(stat -c '%s' -- "$path" 2>/dev/null)"; then
+    READ_ERROR="Failed to inspect $label file"
+    return 1
+  fi
+  if (( size > max_bytes )); then
+    READ_ERROR="$label file exceeds ${max_bytes} bytes"
+    return 1
+  fi
+
+  # Read at most max_bytes + 1 (sentinel preserves trailing newlines for exact size check).
+  if ! content="$(head -c "$((max_bytes + 1))" -- "$path" 2>/dev/null; printf 'x')"; then
+    READ_ERROR="Failed to read $label file"
+    return 1
+  fi
+  content="${content%x}"
+  actual_size="$(printf '%s' "$content" | wc -c)"
+  if (( actual_size > max_bytes )); then
+    READ_ERROR="$label file exceeds ${max_bytes} bytes"
+    return 1
+  fi
+  if [[ -z "${content//[[:space:]]/}" ]]; then
+    READ_ERROR="$label file is empty or unreadable"
+    return 1
+  fi
+
+  BOUNDED_CONTENT="$content"
+  return 0
 }
 
 read_config() {
-  if [[ -f "$CONFIG_FILE" ]]; then
-    jq -c '
-      {
+  CFG_DATA=""
+  local rc=0
+  read_bounded_file "$CONFIG_FILE" "config.json" || rc=$?
+  if (( rc == 2 )); then
+    CFG_DATA="$DEFAULT_CONFIG"
+    return 0
+  fi
+  if (( rc != 0 )); then
+    return 1
+  fi
+
+  local parsed
+  if ! parsed="$(printf '%s' "$BOUNDED_CONTENT" | jq -e -c '
+    if type != "object" then error("config root must be an object") else . end
+    | if (has("globalDefaults") and (.globalDefaults | type != "object")) then error("globalDefaults must be an object") else . end
+    | if (has("perThemeDefaults") and (.perThemeDefaults | type != "object")) then error("perThemeDefaults must be an object") else . end
+    | if (has("rules") and (.rules | type != "array")) then error("rules must be an array") else . end
+    | if any((.rules // [])[]; (type != "object") or ((.class | type) != "string") or (.class == "")) then error("invalid rule entry") else . end
+    | {
         themeSync: (if has("themeSync") then (.themeSync | if . == false then false else true end) else true end),
         globalDefaults: {
           enabled: ((.globalDefaults.enabled // false) == true),
@@ -58,27 +161,63 @@ read_config() {
         perThemeDefaults: (.perThemeDefaults // {}),
         rules: (
           (.rules // [])
-          | map(select(type == "object" and (.class // "") != ""))
           | map({
-              class: (.class | tostring),
+              class: .class,
               title: ((.title // "") | tostring),
               active: (((.active // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end),
               inactive: (((.inactive // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end)
             })
         )
       }
-    ' "$CONFIG_FILE" 2>/dev/null || printf '%s\n' "$DEFAULT_CONFIG"
-  else
-    printf '%s\n' "$DEFAULT_CONFIG"
+  ' 2>/dev/null)"; then
+    READ_ERROR="Invalid config.json; refusing to overwrite"
+    return 1
   fi
+
+  CFG_DATA="$parsed"
 }
 
 read_session() {
-  if [[ -f "$SESSION_FILE" ]]; then
-    jq -c 'if type == "object" then . else {} end' "$SESSION_FILE" 2>/dev/null || printf '{}\n'
-  else
-    printf '{}\n'
+  SESS_DATA=""
+  local rc=0
+  read_bounded_file "$SESSION_FILE" "session.json" || rc=$?
+  if (( rc == 2 )); then
+    SESS_DATA="{}"
+    return 0
   fi
+  if (( rc != 0 )); then
+    return 1
+  fi
+
+  local parsed
+  if ! parsed="$(printf '%s' "$BOUNDED_CONTENT" | jq -e -c '
+    if type != "object" then error("session root must be an object") else . end
+    | with_entries(
+        if (.value | type) != "object" then error("session entry must be an object") else . end
+        | .value = {
+            active: (((.value.active // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end),
+            inactive: (((.value.inactive // 1.00) | tonumber) | if . < 0.10 then 0.10 elif . > 1.00 then 1.00 else ((. * 100 | round) / 100) end)
+          }
+      )
+  ' 2>/dev/null)"; then
+    READ_ERROR="Invalid session.json; refusing to overwrite"
+    return 1
+  fi
+
+  SESS_DATA="$parsed"
+}
+
+load_state_or_fail() {
+  if ! read_config; then
+    fail_state_json "${READ_ERROR:-Invalid config.json; refusing to overwrite}"
+    exit 1
+  fi
+  cfg="$CFG_DATA"
+  if ! read_session; then
+    fail_state_json "${READ_ERROR:-Invalid session.json; refusing to overwrite}"
+    exit 1
+  fi
+  sess="$SESS_DATA"
 }
 
 clamp_opacity() {
@@ -163,11 +302,21 @@ unset_window_props() {
 }
 
 get_active_window_json() {
-  hyprctl activewindow -j 2>/dev/null || printf '{}'
+  local out
+  if out="$(hyprctl activewindow -j 2>/dev/null)" && printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    printf '%s' "$out"
+  else
+    printf '{}'
+  fi
 }
 
 get_clients_json() {
-  hyprctl clients -j 2>/dev/null || printf '[]'
+  local out
+  if out="$(hyprctl clients -j 2>/dev/null)" && printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    printf '%s' "$out"
+  else
+    printf '[]'
+  fi
 }
 
 get_live_opacity() {
@@ -380,7 +529,11 @@ reapply_all() {
   local sess="$2"
   local clients live_addrs pruned_sess
 
-  clients="$(get_clients_json)"
+  SESS_DATA="$sess"
+  if ! clients="$(hyprctl clients -j 2>/dev/null)" || ! printf '%s' "$clients" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    return 0
+  fi
+
   live_addrs="$(printf '%s' "$clients" | jq -c '[.[] | (.address // "" | ascii_downcase) | select(length > 0)]')"
   pruned_sess="$(printf '%s' "$sess" | jq -c --argjson live "$live_addrs" 'with_entries(select((.key | ascii_downcase) as $k | ($live | index($k)) != null))')"
 
@@ -399,7 +552,7 @@ reapply_all() {
     apply_resolved_to_window "$addr" "$cls" "$title" "$cfg" "$sess"
   done < <(printf '%s' "$clients" | jq -c '.[]')
 
-  printf '%s' "$sess"
+  SESS_DATA="$sess"
 }
 
 cmd="${1:-status}"
@@ -421,15 +574,13 @@ done
 case "$cmd" in
   status)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     build_status_json true "" "" "$cfg" "$sess"
     ;;
 
   set)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr=""
     pos=()
     i=0
@@ -468,8 +619,7 @@ case "$cmd" in
 
   step)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr=""
     delta=""
     i=0
@@ -524,8 +674,7 @@ case "$cmd" in
 
   toggle-solid)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr=""
     i=0
     while (( i < ${#args[@]} )); do
@@ -567,8 +716,7 @@ case "$cmd" in
 
   reset)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr=""
     i=0
     while (( i < ${#args[@]} )); do
@@ -603,8 +751,7 @@ case "$cmd" in
 
   rule-add)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     r_class=""
     r_title=""
     r_active=""
@@ -657,8 +804,7 @@ case "$cmd" in
 
   rule-remove)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     r_class=""
     r_title=""
     i=0
@@ -679,14 +825,14 @@ case "$cmd" in
       .rules = [(.rules // [])[] | select((.class == $cls and (.title // "") == $title) | not)]
     ')"
     atomic_write "$CONFIG_FILE" "$cfg"
-    sess="$(reapply_all "$cfg" "$sess")"
+    reapply_all "$cfg" "$sess"
+    sess="$SESS_DATA"
     build_status_json true "" "" "$cfg" "$sess"
     ;;
 
   global-set)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     g_enabled=""
     g_active=""
     g_inactive=""
@@ -727,7 +873,8 @@ case "$cmd" in
     atomic_write "$CONFIG_FILE" "$cfg"
 
     if [[ "$g_apply" == "true" ]]; then
-      sess="$(reapply_all "$cfg" "$sess")"
+      reapply_all "$cfg" "$sess"
+    sess="$SESS_DATA"
     fi
 
     build_status_json true "" "" "$cfg" "$sess"
@@ -735,8 +882,7 @@ case "$cmd" in
 
   theme-sync)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     val="$(parse_bool "${args[0]:-}")" || { error_json "Usage: theme-sync <true|false>" "$cfg"; exit 0; }
     cfg="$(printf '%s' "$cfg" | jq -c --argjson ts "$val" '.themeSync = $ts')"
     atomic_write "$CONFIG_FILE" "$cfg"
@@ -745,8 +891,7 @@ case "$cmd" in
 
   apply-window)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr="$(normalize_addr "${args[0]:-}")"
     if [[ -z "$target_addr" ]]; then
       error_json "Usage: apply-window <address>" "$cfg"
@@ -764,8 +909,7 @@ case "$cmd" in
 
   prune-window)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
+    load_state_or_fail
     target_addr="$(normalize_addr "${args[0]:-}")"
     if [[ -n "$target_addr" ]]; then
       sess="$(printf '%s' "$sess" | jq -c --arg a "$target_addr" 'del(.[$a])')"
@@ -776,15 +920,19 @@ case "$cmd" in
 
   reapply)
     acquire_lock
-    cfg="$(read_config)"
-    sess="$(read_session)"
-    sess="$(reapply_all "$cfg" "$sess")"
+    load_state_or_fail
+    reapply_all "$cfg" "$sess"
+    sess="$SESS_DATA"
     build_status_json true "" "" "$cfg" "$sess"
     ;;
 
   *)
     acquire_lock
-    cfg="$(read_config)"
+    if ! read_config; then
+      fail_state_json "${READ_ERROR:-Invalid config.json; refusing to overwrite}"
+      exit 1
+    fi
+    cfg="$CFG_DATA"
     error_json "Unknown subcommand: $cmd" "$cfg"
     exit 0
     ;;
